@@ -43,6 +43,21 @@ impl EvidenceSource {
     }
 }
 
+/// 真实运行态诊断字段（yoyo #1261 doctor 语义：诊断输出必须是真实运行态
+/// 而非静态声明，杜绝报告与运行态漂移）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct RuntimeDiagnostics {
+    /// 实际运行的二进制路径（std::env::current_exe()）
+    pub exe_path: Option<String>,
+    /// 编译期注入的 git 短 commit（build.rs → QBODY_BUILD_COMMIT），
+    /// 进程 BuildID 的可用代理（优于 mtime：mtime 可被无关重编译触碰）
+    pub build_id: Option<String>,
+    /// 实际加载的 skills 清单（agent-card skills 的 id 列表，来自运行进程内存）
+    pub skills: Vec<String>,
+    /// skills 清单是否可枚举（false = 未接入列表，报告本身不虚构空清单）
+    pub skills_measured: bool,
+}
+
 /// 健康判定 + 自证证据
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HealthReport {
@@ -52,6 +67,8 @@ pub struct HealthReport {
     pub verdict: String,
     pub uptime_secs: u64,
     pub evidence: Vec<(String, EvidenceSource, Option<String>)>,
+    /// 真实运行态诊断（exe 指向 / BuildID / skills 清单）
+    pub diagnostics: RuntimeDiagnostics,
 }
 
 /// 判定词表（yoyo #921 Gap 1：verdict 语义不可硬编码在 if-else 链里）。
@@ -180,6 +197,15 @@ pub fn journal_line_count_evidence(journal_path: Option<&str>) -> (EvidenceSourc
 /// 判定词表驱动（见 `VerdictSpec` / `decide`）：build_report 不再内联裸字符串，
 /// status 承诺一律来自词表条目的 `max_status`。
 pub fn build_report(uptime: u64, sources: &[(EvidenceSource, Option<String>)]) -> HealthReport {
+    build_report_with_diagnostics(uptime, sources, RuntimeDiagnostics::default())
+}
+
+/// 带真实运行态诊断的汇总判定（/health 端点接线用）。
+pub fn build_report_with_diagnostics(
+    uptime: u64,
+    sources: &[(EvidenceSource, Option<String>)],
+    diagnostics: RuntimeDiagnostics,
+) -> HealthReport {
     let source_states: Vec<EvidenceSource> = sources.iter().map(|(s, _)| *s).collect();
     let (spec, status) = decide(&source_states);
 
@@ -193,6 +219,7 @@ pub fn build_report(uptime: u64, sources: &[(EvidenceSource, Option<String>)]) -
         verdict: spec.verdict.to_string(),
         uptime_secs: uptime,
         evidence,
+        diagnostics,
     }
 }
 
@@ -394,6 +421,46 @@ mod tests {
         assert_eq!(spec.verdict, "unverified");
         assert_eq!(status, "unhealthy");
         assert_eq!(VERDICT_UNVERIFIED.max_status, "unhealthy");
+    }
+
+    // ---- 真实运行态诊断（yoyo #1261 doctor 语义）----
+
+    #[test]
+    fn test_runtime_diagnostics_default_is_empty_not_fabricated() {
+        // 未接入列表时报告本身不虚构空清单：skills 为空且 skills_measured=false
+        let d = RuntimeDiagnostics::default();
+        assert!(d.exe_path.is_none());
+        assert!(d.build_id.is_none());
+        assert!(d.skills.is_empty());
+        assert!(!d.skills_measured);
+    }
+
+    #[test]
+    fn test_build_report_with_diagnostics_carries_runtime_state() {
+        let d = RuntimeDiagnostics {
+            exe_path: Some("/proc/self/exe".into()),
+            build_id: Some("abc1234".into()),
+            skills: vec!["q-body-core".into(), "journal".into()],
+            skills_measured: true,
+        };
+        let r = build_report_with_diagnostics(60, &[], d.clone());
+        // 判定语义不因诊断字段而变（零证据 → degraded/healthy）
+        assert_eq!(r.status, "healthy");
+        assert_eq!(r.verdict, "degraded");
+        // 诊断字段如实透传，报告与运行态同源
+        assert_eq!(r.diagnostics, d);
+        assert_eq!(r.diagnostics.skills.len(), 2);
+    }
+
+    #[test]
+    fn test_build_report_default_diagnostics_back_compat() {
+        // 旧 build_report 路径（无诊断）也必须可序列化且诊断字段为默认空——
+        // 保持既有调用方语义不回退
+        let r = build_report(60, &[]);
+        assert_eq!(r.verdict, "degraded");
+        assert_eq!(r.status, "healthy");
+        assert!(r.diagnostics.skills.is_empty());
+        assert!(!r.diagnostics.skills_measured);
     }
 
     #[test]
