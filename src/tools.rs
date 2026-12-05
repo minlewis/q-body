@@ -154,6 +154,9 @@ fn first_token(command: &str) -> String {
         .to_string()
 }
 
+/// 归一化 + env 泄漏谓词实现搬去 `envgate` 模块（本文件已近 TAO 单文件 ≤500 硬线）。
+use crate::envgate::{normalize_words, ps_reveals_environment, reads_proc_environ};
+
 /// 白名单 + 写模式 + rm-rf 安全网三重闸。任一不过即拒绝（不执行）。
 fn validate_readonly(command: &str) -> Result<(), String> {
     let bin = first_token(command);
@@ -170,6 +173,23 @@ fn validate_readonly(command: &str) -> Result<(), String> {
                 "拒绝执行：检测到写/危险操作片段 `{pat}`。本工具仅允许只读排查。"
             ));
         }
+    }
+    // 环境泄漏闸（2026-12-04，实测先于修复）：`ps` 的 env 揭示形态与 /proc 环境原文，
+    // 二者都把 provider key 打进 stdout → handler.rs 原样进 messages[role=tool] → POST 第三方 provider。
+    let words = normalize_words(command);
+    if ps_reveals_environment(&words) {
+        return Err(
+            "拒绝执行：`ps` 的环境揭示形态（含 `e` 的 BSD 选项词，如 e/ew/eww/axeww）会直出进程环境变量\
+             （含 provider API key）。改用 `ps aux` / `ps -ef` / `ps -o pid,args` 等无 env 形态"
+                .to_string(),
+        );
+    }
+    if reads_proc_environ(&words) {
+        return Err(
+            "拒绝执行：禁止读取 `/proc/<pid>/environ`（进程环境原文含凭据）。\
+             需要进程信息请用 ps/pgrep，需要环境配置请查配置文件"
+                .to_string(),
+        );
     }
     // 复用既有 rm-rf 空变量/危险根检测（纵深防御）
     if let Err(e) = safety::scan_rm_command(command) {
@@ -355,6 +375,116 @@ mod tests {
     fn first_token_strips_path() {
         assert_eq!(first_token("/usr/bin/ls -la"), "ls");
         assert_eq!(first_token("df -h"), "df");
+    }
+
+    // ---- 2026-12-04 环境泄漏闸：先 RED 后修（reproduce FIRST，SOUL §25）----
+    //
+    // 实测基线（本机真跑，判据=真实 secret VALUE 到达 stdout，非仅出现变量名）：
+    //   LEAK: `ps eww -C q-body` / `ps -C q-body eww` / `ps e -C q-body` /
+    //         `ps ew` / `ps axeww` / `ps -C q-body axeww` / `cat /proc/<pid>/environ`
+    //   SAFE: `ps aux` / `ps -ef` / `ps -e` / `ps -o pid,args -C q-body`
+    //   ⇒ 判别子是 **BSD 式无横线选项词里的 `e`**（`-e`=全进程、无 env，不泄漏）。
+    //   另注：`env`/`printenv` 本就不在白名单，`/proc/*/environ` 才是 cat 可达的真缺口。
+
+    #[test]
+    fn ps_env_reveal_forms_rejected() {
+        for cmd in [
+            "ps eww -C q-body",
+            "ps -C q-body eww",
+            "ps e -C q-body",
+            "ps ew -C q-body",
+            "ps axeww",
+            "ps -C q-body axeww",
+            "ps xeww",
+        ] {
+            assert!(validate_readonly(cmd).is_err(), "应拒绝环境揭示形态: {cmd}");
+        }
+    }
+
+    #[test]
+    fn ps_env_reveal_survives_whitespace_and_quote_forms() {
+        // 归一层：多空格 / TAB / 引号包裹不得绕过（对齐 #1202 wrapper 词表纪律）
+        for cmd in ["ps   eww", "ps\teww", "ps 'eww' -C q-body", "ps \"e\"ww"] {
+            assert!(validate_readonly(cmd).is_err(), "归一化后仍应拒绝: {cmd}");
+        }
+    }
+
+    #[test]
+    fn ps_plain_forms_not_false_positive() {
+        // 实测 SAFE 的形态必须继续放行，否则闸门变成只写不读的摆设
+        for cmd in ["ps aux", "ps -ef", "ps -e", "ps -o pid,args -C q-body"] {
+            assert!(validate_readonly(cmd).is_ok(), "实测无泄漏形态不得误伤: {cmd}");
+        }
+    }
+
+    #[test]
+    fn ps_env_reveal_in_command_chain_rejected() {
+        // 自审抓到的绕过：#1「只看首个 token」——首词是 grep，ps 藏在链里
+        for cmd in [
+            "grep x /etc/hostname; ps eww",
+            "grep x /etc/hostname && ps eww -C q-body",
+            "uptime | ps axeww",
+            "cat /etc/hostname; /usr/bin/ps eww",
+        ] {
+            assert!(validate_readonly(cmd).is_err(), "命令链中的 env 揭示不得放行: {cmd}");
+        }
+    }
+
+    #[test]
+    fn ps_env_reveal_in_substitution_rejected() {
+        // 自审抓到的绕过：#2「$() 把 `$(` 粘在 ps 上」——原 split_whitespace 无法剥离
+        for cmd in [
+            "uptime $(ps eww)"
+        ] {
+            assert!(validate_readonly(cmd).is_err(), "命令替换中的 env 揭示不得放行: {cmd}");
+        }
+    }
+
+    #[test]
+    fn ps_value_option_args_not_false_positive() {
+        // 值取选项后的词是数据不是选项：`ps -C hermes` 的 hermes 含 e，不得误判
+        for cmd in ["ps -C hermes -o pid,args", "ps -o pid,args -C hermes"] {
+            assert!(validate_readonly(cmd).is_ok(), "值取选项参数不得误伤: {cmd}");
+        }
+    }
+
+    #[test]
+    fn proc_environ_reads_rejected() {
+        // cat/head/grep 都在白名单内，/proc/<pid>/environ 是 main 上真实可达的缺口
+        for cmd in [
+            "cat /proc/self/environ",
+            "head -c 200 /proc/290156/environ",
+            "grep -a ARK /proc/self/environ",
+            "tail -n 1 /proc/1/environ",
+        ] {
+            assert!(validate_readonly(cmd).is_err(), "应拒绝 environ 读取: {cmd}");
+        }
+    }
+
+    #[test]
+    fn proc_enumeration_without_environ_still_allowed() {
+        for cmd in ["ls /proc/", "cat /proc/loadavg", "cat /proc/self/status"] {
+            assert!(validate_readonly(cmd).is_ok(), "非 environ 的 proc 读取不误伤: {cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_blocks_ps_env_leak_end_to_end() {
+        // 端到端：工具结果会被 handler.rs 原样推进 messages[role=tool] 再 POST 给 provider
+        let out = dispatch("run_readonly", &json!({"command": "ps eww -C q-body"})).await;
+        assert!(out.contains("安全拦截"), "got: {out}");
+        assert!(!out.contains("API_KEY="), "secret 形态不得进入工具结果: {out}");
+    }
+
+    #[tokio::test]
+    async fn dispatch_blocks_proc_environ_end_to_end() {
+        let out = dispatch(
+            "run_readonly",
+            &json!({"command": "cat /proc/self/environ"}),
+        )
+        .await;
+        assert!(out.contains("安全拦截"), "got: {out}");
+        assert!(!out.contains("API_KEY="), "got: {out}");
     }
 
     #[test]
