@@ -52,6 +52,70 @@ pub fn empty_output_verdict(exit_code: i32) -> String {
     }
 }
 
+/// run_readonly 允许的命令前缀（首个可执行词）。
+/// 显式白名单：只放行只读排查工具，写操作一律拒绝。
+/// 单一事实源：`tool_specs()` 的 description 由本表派生（issue #229），
+/// 声明与闸门漂移即测试红。
+pub(super) const ALLOWED_BINS: &[&str] = &[
+    "systemctl",
+    "journalctl",
+    "ps",
+    "pgrep",
+    "ss",
+    "df",
+    "du",
+    "free",
+    "uptime",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "stat",
+    "who",
+    "date",
+    "hostname",
+    "uname",
+    "id",
+];
+
+/// description 中「允许命令清单」段的边界标记（机器可解析，勿手抄）。
+const ALLOWED_BINS_SEGMENT_PREFIX: &str = "允许的只读命令[";
+const ALLOWED_BINS_SEGMENT_SUFFIX: &str = "]";
+
+/// 从 `ALLOWED_BINS` 渲染出的清单段，唯一来源。
+pub fn allowed_bins_segment() -> String {
+    format!(
+        "{ALLOWED_BINS_SEGMENT_PREFIX}{}{ALLOWED_BINS_SEGMENT_SUFFIX}",
+        ALLOWED_BINS.join(",")
+    )
+}
+
+/// run_readonly 的工具描述：清单段从常量派生，语义说明手写但不含 bin 名。
+pub fn run_readonly_description() -> String {
+    format!(
+        "在服务器上执行一条只读排查命令（运维巡检用）。{} \
+         只放行清单内的只读子命令，禁止任何修改/删除/重启写操作；\
+         不在清单内的命令在触碰 shell 前一律拒绝。",
+        allowed_bins_segment()
+    )
+}
+
+/// 从任意工具描述文本中解析出被声明允许的 bin 名集合。
+/// 供测试断言「描述声明 == 执行闸门」；解析失败返回 None（清单段缺失即漂移）。
+pub fn declared_bins(description: &str) -> Option<Vec<String>> {
+    let start = description.find(ALLOWED_BINS_SEGMENT_PREFIX)? + ALLOWED_BINS_SEGMENT_PREFIX.len();
+    let rest = &description[start..];
+    let end = rest.find(ALLOWED_BINS_SEGMENT_SUFFIX)?;
+    Some(
+        rest[..end]
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
+}
+
 /// 声明给 LLM 的工具 schema（OpenAI function-calling 格式）。
 pub fn tool_specs() -> serde_json::Value {
     json!([
@@ -59,7 +123,7 @@ pub fn tool_specs() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "run_readonly",
-                "description": "在服务器上执行一条只读排查命令（运维巡检用）。允许: systemctl status/is-active, journalctl, ps, pgrep, ss, df, du, free, uptime, ls, cat, head, tail, grep, curl(GET), stat, who, date。禁止任何修改/删除/重启写操作。",
+                "description": run_readonly_description(),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -85,31 +149,6 @@ pub fn tool_specs() -> serde_json::Value {
         }
     ])
 }
-
-/// run_readonly 允许的命令前缀（首个可执行词）。
-/// 显式白名单：只放行只读排查工具，写操作一律拒绝。
-const ALLOWED_BINS: &[&str] = &[
-    "systemctl",
-    "journalctl",
-    "ps",
-    "pgrep",
-    "ss",
-    "df",
-    "du",
-    "free",
-    "uptime",
-    "ls",
-    "cat",
-    "head",
-    "tail",
-    "grep",
-    "stat",
-    "who",
-    "date",
-    "hostname",
-    "uname",
-    "id",
-];
 
 /// run_readonly 即使 bin 合法，也拦截这些明显带写语义的参数/子命令。
 const WRITE_PATTERNS: &[&str] = &[
@@ -355,6 +394,54 @@ mod tests {
     fn first_token_strips_path() {
         assert_eq!(first_token("/usr/bin/ls -la"), "ls");
         assert_eq!(first_token("df -h"), "df");
+    }
+
+    // ---- issue #229：工具声明与执行闸门必须同源（漂移即红） ----
+
+    /// 描述里声明的 bin 集合 == 执行闸门的 ALLOWED_BINS 集合（两侧任一漂移即红）。
+    #[test]
+    fn tool_description_bins_equal_allowed_bins() {
+        let desc = run_readonly_description();
+        let declared = declared_bins(&desc).expect("描述缺少清单段——声明与闸门已漂移");
+        let mut declared_sorted = declared.clone();
+        declared_sorted.sort();
+        let mut allowed_sorted: Vec<String> = ALLOWED_BINS.iter().map(|s| s.to_string()).collect();
+        allowed_sorted.sort();
+        assert_eq!(
+            declared_sorted, allowed_sorted,
+            "description 声明的 bin 与 ALLOWED_BINS 不一致（漂移）: {desc}"
+        );
+    }
+
+    /// tool_specs() 实际下发的那份 JSON 也必须同源（防绕过 helper 直接改 JSON 字面量）。
+    #[test]
+    fn tool_specs_json_description_is_derived() {
+        let specs = tool_specs();
+        let desc = specs[0]["function"]["description"]
+            .as_str()
+            .expect("run_readonly 缺少 description");
+        let declared = declared_bins(desc).expect("tool_specs 下发的描述缺少清单段");
+        let mut declared_sorted = declared;
+        declared_sorted.sort();
+        let mut allowed_sorted: Vec<String> = ALLOWED_BINS.iter().map(|s| s.to_string()).collect();
+        allowed_sorted.sort();
+        assert_eq!(declared_sorted, allowed_sorted, "tool_specs JSON: {desc}");
+    }
+
+    /// 清单段之外不许出现任何 bin 名（抓「手抄第二个清单」的老毛病，如 curl(GET)）。
+    #[test]
+    fn no_hand_copied_bin_names_outside_segment() {
+        let desc = run_readonly_description();
+        let seg = allowed_bins_segment();
+        let outside = desc.replacen(&seg, "", 1);
+        for bin in ALLOWED_BINS {
+            assert!(
+                !outside.contains(bin),
+                "bin `{bin}` 出现在清单段之外（手抄残留 → 声明可与闸门漂移）: {desc}"
+            );
+        }
+        // 曾经漂移过的具体样本：curl 被写进描述却不在白名单
+        assert!(!desc.contains("curl"), "curl 不在 ALLOWED_BINS，不得出现在描述里: {desc}");
     }
 
     #[test]
