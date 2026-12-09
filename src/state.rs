@@ -72,15 +72,31 @@ impl TaskStore {
     }
 
     /// 标记 Task 为失败
+    ///
+    /// 状态与内容同源：错误文本既进 status.message，也追加进 history + artifacts，
+    /// 让客户端（SendMessageResponse / WebUI 读 artifacts[0]）仍能拿到文本——
+    /// 状态改 failed 不等于让回复变空白。
+    ///
+    /// 此前本方法是死码（`grep -rn fail_task src/` 只有定义本身），因为 query_llm
+    /// 把错误返回成 String 再由 add_reply 写成 completed（issue #231）。
     pub async fn fail_task(&self, task_id: &str, error: &str) {
         let mut store = self.tasks.write().await;
         if let Some(task) = store.get_mut(task_id) {
-            task.status.state = TaskState::failed;
-            task.status.message = Some(Message {
+            let err_msg = Message {
                 role: "agent".into(),
                 parts: vec![crate::a2a::types::Part::text(error)],
                 message_id: None,
-            });
+            };
+            if let Some(ref mut history) = task.history {
+                history.push(err_msg.clone());
+            }
+            task.artifacts = Some(vec![Artifact {
+                parts: vec![crate::a2a::types::Part::text(error)],
+                name: Some("response".into()),
+                last_chunk: Some(true),
+            }]);
+            task.status.state = TaskState::failed;
+            task.status.message = Some(err_msg);
         }
     }
 
