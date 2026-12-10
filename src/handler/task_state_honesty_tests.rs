@@ -2,7 +2,7 @@
 //!
 //! 从 handler.rs 拆出以控制单文件行数（TAO 真硬线 单文件 ≤500）。
 //! `mod task_state_honesty_tests` 在 handler.rs 里以 `#[path]` 声明，
-//! 故此处 `use super::*` 指向 handler 模块（可访问私有 LLM_PROVIDERS / QBodyHandler）。
+//! 故此处 `use super::*` 指向 handler 模块（可访问私有 DEFAULT_LLM_PROVIDERS / QBodyHandler）。
 
 use super::*;
 use crate::a2a::types::{AgentCard, TaskState};
@@ -42,7 +42,7 @@ struct BlankKeys {
 
 impl BlankKeys {
     fn set() -> Self {
-        let previous = LLM_PROVIDERS
+        let previous = DEFAULT_LLM_PROVIDERS
             .iter()
             .map(|p| {
                 let old = std::env::var(p.api_key_env).ok();
