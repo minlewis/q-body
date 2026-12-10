@@ -10,6 +10,7 @@
 
 use crate::validator::argv;
 use crate::validator::command as safety;
+use crate::validator::verb;
 use serde_json::json;
 use std::process::Command;
 use tokio::time::{Duration, timeout};
@@ -112,46 +113,21 @@ const ALLOWED_BINS: &[&str] = &[
     "id",
 ];
 
-/// run_readonly 即使 bin 合法，也拦截这些明显带写语义的参数/子命令。
-const WRITE_PATTERNS: &[&str] = &[
-    "rm ",
-    "mv ",
-    "cp ",
-    ">",
-    ">>",
-    "&& rm",
-    "mkfs",
-    "dd ",
-    "shutdown",
-    "reboot",
-    "halt",
-    "poweroff",
-    "kill",
-    "killall",
-    "pkill",
-    "chmod",
-    "chown",
-    "mkdir",
-    "touch",
-    "truncate",
-    "systemctl restart",
-    "systemctl stop",
-    "systemctl disable",
-    "systemctl start",
-    "systemctl enable",
-    "systemctl reset-failed",
-];
-
-/// 白名单 + 写模式 + rm-rf 安全网三重闸。任一不过即拒绝（不执行）。
+/// run_readonly 白名单 + 写语义 + rm-rf 安全网三重闸。任一不过即拒绝（不执行）。
 ///
 /// 逐**段**判定（借鉴 yolo #1202 的 argv 思路）：复合命令 `ls | tee /etc/x` 的段首词
 /// `tee` 不在白名单 → 整条拒绝。修复前只校验整条命令首词，后续段从未被看。
+///
+/// 写语义按 **argv 位置**判定（`validator::verb`），不再扫全串子串——旧 `WRITE_PATTERNS`
+/// 同时太宽（`grep -r kill /var/log` 参数位的 kill 被当动词误杀）和太窄
+/// （`systemctl --no-block restart` / `journalctl --vacuum-size=1M` 全放行）。
 fn validate_readonly(command: &str) -> Result<(), String> {
     let segs = argv::segments(command).map_err(|e| format!("拒绝执行：{e}"))?;
     if segs.is_empty() {
         return Err("拒绝执行：命令为空".to_string());
     }
     for seg in &segs {
+        let tokens: Vec<String> = seg.split_whitespace().map(|t| t.to_string()).collect();
         let bin = argv::first_word(seg);
         if !ALLOWED_BINS.contains(&bin.as_str()) {
             return Err(format!(
@@ -159,12 +135,10 @@ fn validate_readonly(command: &str) -> Result<(), String> {
                 ALLOWED_BINS.join(", ")
             ));
         }
-    }
-    // systemctl 单独再查子命令（ALLOWED_BINS 有 systemctl，但只准只读子命令）
-    for pat in WRITE_PATTERNS {
-        if command.contains(pat) {
+        // bin 合法后，只按该 bin 的写语义词表判 argv 位置（参数位出现的黑名单词是数据）
+        if let Some(hit) = verb::forbidden_write(&bin, &tokens[1..]) {
             return Err(format!(
-                "拒绝执行：检测到写/危险操作片段 `{pat}`。本工具仅允许只读排查。"
+                "拒绝执行：`{bin}` 的写操作/危险参数 `{hit}`。本工具仅允许只读排查。"
             ));
         }
     }
@@ -251,6 +225,55 @@ async fn run_shell(command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- 2026-12-10 子串表 → argv 位置判定（yoyo #1202 step 3）----
+    // 修复前实测（本探针真跑）：参数位的 `kill`/`>` 误杀只读命令，
+    // 而 `systemctl  restart` / `--no-block restart` / `journalctl --rotate` 全放行。
+
+    #[test]
+    fn readonly_args_with_blacklist_words_are_not_killed() {
+        // 误杀修复：黑名单词出现在参数位 = 数据，不是动词
+        assert!(validate_readonly("journalctl -u q-body -g \"kill\"").is_ok());
+        assert!(validate_readonly("grep -r kill /var/log").is_ok());
+        assert!(validate_readonly("du -h --exclude=killme /tmp").is_ok());
+        // 引号内的 `>` 只是字符（argv::segments 已拒未引用重定向）
+        assert!(validate_readonly("grep \"a>b\" /etc/hostname").is_ok());
+    }
+
+    #[test]
+    fn write_verbs_rejected_in_spellings_substring_table_missed() {
+        // 漏放修复：子串表只钉住「systemctl restart」这一种写法
+        assert!(validate_readonly("systemctl  restart nginx").is_err());
+        assert!(validate_readonly("systemctl --no-block restart nginx").is_err());
+        assert!(validate_readonly("systemctl --quiet stop nginx").is_err());
+        assert!(validate_readonly("journalctl --rotate").is_err());
+        assert!(validate_readonly("journalctl --vacuum-size=1M").is_err());
+        assert!(validate_readonly("hostname pwned").is_err());
+        assert!(validate_readonly("date -s 2026-01-01").is_err());
+    }
+
+    #[tokio::test]
+    async fn readonly_param_with_kill_word_really_runs_end_to_end() {
+        // 误杀修复的端到端回执：闸门放行后真实 shell 真跑出磁盘用量，
+        // 不再被参数位的 `kill` 子串拦在门口（修复前 dispatch 返回「⛔ 安全拦截」）
+        let out = dispatch(
+            "run_readonly",
+            &json!({"command": "du -h --exclude=killme /etc/hostname"}),
+        )
+        .await;
+        assert!(!out.contains("安全拦截"), "got: {out}");
+        assert!(out.contains("hostname"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn readonly_status_still_passes_end_to_end() {
+        let out = dispatch(
+            "run_readonly",
+            &json!({"command": "systemctl is-active q-body"}),
+        )
+        .await;
+        assert!(!out.contains("安全拦截"), "got: {out}");
+    }
 
     #[tokio::test]
     async fn readonly_runs_df() {
