@@ -8,7 +8,9 @@
 //!
 //! 第一版（运维手）只给最小工具，范围驱动，不做通用 shell。
 
+use crate::validator::argv;
 use crate::validator::command as safety;
+use crate::validator::verb;
 use serde_json::json;
 use std::process::Command;
 use tokio::time::{Duration, timeout};
@@ -111,63 +113,32 @@ const ALLOWED_BINS: &[&str] = &[
     "id",
 ];
 
-/// run_readonly 即使 bin 合法，也拦截这些明显带写语义的参数/子命令。
-const WRITE_PATTERNS: &[&str] = &[
-    "rm ",
-    "mv ",
-    "cp ",
-    ">",
-    ">>",
-    "&& rm",
-    "mkfs",
-    "dd ",
-    "shutdown",
-    "reboot",
-    "halt",
-    "poweroff",
-    "kill",
-    "killall",
-    "pkill",
-    "chmod",
-    "chown",
-    "mkdir",
-    "touch",
-    "truncate",
-    "systemctl restart",
-    "systemctl stop",
-    "systemctl disable",
-    "systemctl start",
-    "systemctl enable",
-    "systemctl reset-failed",
-];
-
-fn first_token(command: &str) -> String {
-    command
-        .trim()
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_start_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_string()
-}
-
-/// 白名单 + 写模式 + rm-rf 安全网三重闸。任一不过即拒绝（不执行）。
+/// run_readonly 白名单 + 写语义 + rm-rf 安全网三重闸。任一不过即拒绝（不执行）。
+///
+/// 逐**段**判定（借鉴 yolo #1202 的 argv 思路）：复合命令 `ls | tee /etc/x` 的段首词
+/// `tee` 不在白名单 → 整条拒绝。修复前只校验整条命令首词，后续段从未被看。
+///
+/// 写语义按 **argv 位置**判定（`validator::verb`），不再扫全串子串——旧 `WRITE_PATTERNS`
+/// 同时太宽（`grep -r kill /var/log` 参数位的 kill 被当动词误杀）和太窄
+/// （`systemctl --no-block restart` / `journalctl --vacuum-size=1M` 全放行）。
 fn validate_readonly(command: &str) -> Result<(), String> {
-    let bin = first_token(command);
-    if !ALLOWED_BINS.contains(&bin.as_str()) {
-        return Err(format!(
-            "拒绝执行：`{bin}` 不在只读白名单内。允许: {}",
-            ALLOWED_BINS.join(", ")
-        ));
+    let segs = argv::segments(command).map_err(|e| format!("拒绝执行：{e}"))?;
+    if segs.is_empty() {
+        return Err("拒绝执行：命令为空".to_string());
     }
-    // systemctl 单独再查子命令（ALLOWED_BINS 有 systemctl，但只准只读子命令）
-    for pat in WRITE_PATTERNS {
-        if command.contains(pat) {
+    for seg in &segs {
+        let tokens: Vec<String> = seg.split_whitespace().map(|t| t.to_string()).collect();
+        let bin = argv::first_word(seg);
+        if !ALLOWED_BINS.contains(&bin.as_str()) {
             return Err(format!(
-                "拒绝执行：检测到写/危险操作片段 `{pat}`。本工具仅允许只读排查。"
+                "拒绝执行：段 `{seg}` 的 `{bin}` 不在只读白名单内。允许: {}",
+                ALLOWED_BINS.join(", ")
+            ));
+        }
+        // bin 合法后，只按该 bin 的写语义词表判 argv 位置（参数位出现的黑名单词是数据）
+        if let Some(hit) = verb::forbidden_write(&bin, &tokens[1..]) {
+            return Err(format!(
+                "拒绝执行：`{bin}` 的写操作/危险参数 `{hit}`。本工具仅允许只读排查。"
             ));
         }
     }
@@ -255,6 +226,55 @@ async fn run_shell(command: &str) -> String {
 mod tests {
     use super::*;
 
+    // ---- 2026-12-10 子串表 → argv 位置判定（yoyo #1202 step 3）----
+    // 修复前实测（本探针真跑）：参数位的 `kill`/`>` 误杀只读命令，
+    // 而 `systemctl  restart` / `--no-block restart` / `journalctl --rotate` 全放行。
+
+    #[test]
+    fn readonly_args_with_blacklist_words_are_not_killed() {
+        // 误杀修复：黑名单词出现在参数位 = 数据，不是动词
+        assert!(validate_readonly("journalctl -u q-body -g \"kill\"").is_ok());
+        assert!(validate_readonly("grep -r kill /var/log").is_ok());
+        assert!(validate_readonly("du -h --exclude=killme /tmp").is_ok());
+        // 引号内的 `>` 只是字符（argv::segments 已拒未引用重定向）
+        assert!(validate_readonly("grep \"a>b\" /etc/hostname").is_ok());
+    }
+
+    #[test]
+    fn write_verbs_rejected_in_spellings_substring_table_missed() {
+        // 漏放修复：子串表只钉住「systemctl restart」这一种写法
+        assert!(validate_readonly("systemctl  restart nginx").is_err());
+        assert!(validate_readonly("systemctl --no-block restart nginx").is_err());
+        assert!(validate_readonly("systemctl --quiet stop nginx").is_err());
+        assert!(validate_readonly("journalctl --rotate").is_err());
+        assert!(validate_readonly("journalctl --vacuum-size=1M").is_err());
+        assert!(validate_readonly("hostname pwned").is_err());
+        assert!(validate_readonly("date -s 2026-01-01").is_err());
+    }
+
+    #[tokio::test]
+    async fn readonly_param_with_kill_word_really_runs_end_to_end() {
+        // 误杀修复的端到端回执：闸门放行后真实 shell 真跑出磁盘用量，
+        // 不再被参数位的 `kill` 子串拦在门口（修复前 dispatch 返回「⛔ 安全拦截」）
+        let out = dispatch(
+            "run_readonly",
+            &json!({"command": "du -h --exclude=killme /etc/hostname"}),
+        )
+        .await;
+        assert!(!out.contains("安全拦截"), "got: {out}");
+        assert!(out.contains("hostname"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn readonly_status_still_passes_end_to_end() {
+        let out = dispatch(
+            "run_readonly",
+            &json!({"command": "systemctl is-active q-body"}),
+        )
+        .await;
+        assert!(!out.contains("安全拦截"), "got: {out}");
+    }
+
     #[tokio::test]
     async fn readonly_runs_df() {
         let out = dispatch("run_readonly", &json!({"command": "df -h /"})).await;
@@ -281,6 +301,22 @@ mod tests {
     async fn rejects_redirect() {
         let out = dispatch("run_readonly", &json!({"command": "ls > /tmp/x"})).await;
         assert!(out.contains("安全拦截"));
+    }
+
+    /// 端到端：复合命令的**第二段**写操作必须被 dispatch 拦下并回喂拦截消息。
+    /// 阴性对照（修复前旧实现）实测：`ls | tee /etc/cron.d/qbody-pwn` 被放行。
+    #[tokio::test]
+    async fn rejects_write_in_pipe_segment_end_to_end() {
+        let out = dispatch(
+            "run_readonly",
+            &json!({"command": "ls | tee /tmp/qbody-pipe-segment-probe"}),
+        )
+        .await;
+        assert!(out.contains("安全拦截"), "got: {out}");
+        assert!(
+            !std::path::Path::new("/tmp/qbody-pipe-segment-probe").exists(),
+            "文件被真的写了——闸门没生效"
+        );
     }
 
     #[tokio::test]
@@ -353,8 +389,36 @@ mod tests {
 
     #[test]
     fn first_token_strips_path() {
-        assert_eq!(first_token("/usr/bin/ls -la"), "ls");
-        assert_eq!(first_token("df -h"), "df");
+        assert_eq!(argv::first_word("/usr/bin/ls -la"), "ls");
+        assert_eq!(argv::first_word("df -h"), "df");
+    }
+
+    // ---- 逐段判定（yoyo #1202 argv 路线，2026-12-07）----
+    // 修复前 `ls | tee /etc/cron.d/x` 首词 ls 合法、无黑名单子串 → 被放行。
+    // 这三个测试在修复前必须失败，修复后必须通过（§25 能想象它失败）。
+
+    #[test]
+    fn rejects_write_bin_in_second_segment() {
+        assert!(validate_readonly("ls | tee /etc/cron.d/x").is_err());
+        assert!(validate_readonly("ls; tee /tmp/x").is_err());
+        assert!(validate_readonly("cat /etc/hostname && sed -i s/a/b/ /etc/x").is_err());
+        assert!(validate_readonly("uptime && rm /tmp/x").is_err());
+    }
+
+    #[test]
+    fn allows_readonly_chain() {
+        assert!(validate_readonly("journalctl -u q-body | grep ERROR").is_ok());
+        assert!(validate_readonly("ls && uptime").is_ok());
+        assert!(validate_readonly("df -h | head -5").is_ok());
+    }
+
+    #[test]
+    fn rejects_substitution_and_redirect_spellings() {
+        // 反引号/$( 让段边界不可判 → 拒绝；重定向无论哪个符号
+        assert!(validate_readonly("ls `id`").is_err());
+        assert!(validate_readonly("ls $(id)").is_err());
+        assert!(validate_readonly("ls >> /tmp/x").is_err());
+        assert!(validate_readonly("ls 2> /tmp/x").is_err());
     }
 
     #[test]
