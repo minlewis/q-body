@@ -102,8 +102,10 @@ async fn get_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let exe_ev = exe_mtime_evidence(exe_src.as_deref(), now_secs);
-    let journal_ev =
-        journal_freshness_evidence(std::env::var("QBODY_JOURNAL_PATH").ok().as_deref());
+    let journal_ev = journal_freshness_evidence(
+        std::env::var("QBODY_JOURNAL_PATH").ok().as_deref(),
+        now_secs,
+    );
     // 证据 3：pump 统计锚定 JSONL 落盘行数（yoyo evt-0028：file reads 替代自报计数）
     let journal_lc_ev =
         journal_line_count_evidence(std::env::var("QBODY_JOURNAL_PATH").ok().as_deref());
