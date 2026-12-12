@@ -129,7 +129,9 @@ mod tests {
 
     #[test]
     fn test_env_gate_states() {
-        // 单条测试内顺序验证全部 env 门控状态，避免并行测试互相改同一变量
+        // 单条测试内顺序验证全部 env 门控状态；并持全局 env 锁串行化，
+        // 防同一进程内其它 env 测试（如 test_price_env_override_states）并行互踩。
+        let _guard = crate::test_env_lock::lock();
         clear_env();
         assert_eq!(cost_warn_threshold_usd(), None);
 
@@ -149,6 +151,8 @@ mod tests {
 
     #[test]
     fn test_estimate_cost_basic() {
+        // 读默认价也算共享资源：与写 env 的测试并行时会被看到临时值，故同样持锁。
+        let _guard = crate::test_env_lock::lock();
         // 默认基准：1M input = $0.44；1M output = $1.32；混合按比例
         assert!((estimate_cost_usd(1_000_000, 0) - 0.44).abs() < 1e-9);
         assert!((estimate_cost_usd(0, 1_000_000) - 1.32).abs() < 1e-9);
@@ -157,7 +161,8 @@ mod tests {
 
     #[test]
     fn test_price_env_override_states() {
-        // 单条测试内顺序验证全部 env 覆盖状态，避免并行测试互相改同一变量
+        // 单条测试内顺序验证全部 env 覆盖状态；持全局 env 锁串行化。
+        let _guard = crate::test_env_lock::lock();
         unsafe {
             std::env::remove_var("QBODY_COST_INPUT_USD_PER_MTOK");
             std::env::remove_var("QBODY_COST_OUTPUT_USD_PER_MTOK");
@@ -191,7 +196,8 @@ mod tests {
 
     #[test]
     fn test_check_warn_threshold_gate_states() {
-        // 单条测试内顺序验证，避免并行测试互相改同一变量
+        // 单条测试内顺序验证；持全局 env 锁串行化（本条即 2026-12-05 实测红点）。
+        let _guard = crate::test_env_lock::lock();
         clear_env();
         assert!(check_cost_warn("t", 999.0, "x").is_none()); // 门控关闭不触发
 
