@@ -173,7 +173,7 @@ impl QBodyHandler {
         // persisted 判定用写后回读自验：写成功 + 回读可解析且内容一致才算 true
         let mut persisted = false;
         let mut artifact_evidence: Option<serde_json::Value> = None;
-        if let Ok(path) = std::env::var("QBODY_JOURNAL_PATH") {
+        if let Some(path) = crate::journal_path::journal_path() {
             persisted = journal.persist_verified_to_jsonl(&path).unwrap_or(false);
             drop(journal);
             // executed-artifact 回查（借鉴 yoyo-evolve Day 214）：persisted: true
