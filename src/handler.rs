@@ -291,29 +291,31 @@ impl QBodyHandler {
             .await;
 
         // === 核心：调 LLM ===
-        let reply = self.query_llm(&task_id, &user_text).await;
+        // 失败不再伪装成 completed：Err 走 fail_task，让任务状态自报失败（issue #231）
+        match self.query_llm(&task_id, &user_text).await {
+            Ok(reply) => {
+                let agent_msg = Message {
+                    role: "assistant".into(),
+                    parts: vec![Part::text(&reply)],
+                    message_id: Some(Uuid::new_v4().to_string()),
+                };
 
-        // agent 回复
-        let agent_msg = Message {
-            role: "assistant".into(),
-            parts: vec![Part::text(&reply)],
-            message_id: Some(Uuid::new_v4().to_string()),
-        };
+                let artifact = Artifact {
+                    parts: vec![Part::text(&reply)],
+                    name: Some("response".into()),
+                    last_chunk: Some(true),
+                };
 
-        let artifact = Artifact {
-            parts: vec![Part::text(&reply)],
-            name: Some("response".into()),
-            last_chunk: Some(true),
-        };
-
-        self.task_store
-            .add_reply(&task_id, agent_msg, vec![artifact])
-            .await;
-
-        // 标记为 completed
-        self.task_store
-            .update_status(&task_id, TaskState::completed)
-            .await;
+                // add_reply 内部即置 completed（唯一置 completed 的位置，不重复写状态）
+                self.task_store
+                    .add_reply(&task_id, agent_msg, vec![artifact])
+                    .await;
+            }
+            Err(err) => {
+                tracing::warn!(task_id = %task_id, "q-body task failed: {}", err);
+                self.task_store.fail_task(&task_id, &err).await;
+            }
+        }
 
         // 获取完整 Task 并返回
         match self.task_store.get_task(&task_id).await {
@@ -371,7 +373,7 @@ impl QBodyHandler {
     /// 流程：LLM → 若返回 tool_calls 则真实执行 → 结果回喂 → 继续，
     /// 直到 LLM 不再调用工具（给最终答复）或达到步数/时长上限。
     /// 这是 q-body 从「一问一答 chatbot」变成「能对环境行动的 agent」的接线点。
-    async fn query_llm(&self, source: &str, user_text: &str) -> String {
+    async fn query_llm(&self, source: &str, user_text: &str) -> Result<String, String> {
         const SOUL_CONTEXT_BUDGET_CHARS: usize = 2000;
         const MAX_TOOL_STEPS: usize = 6;
 
@@ -414,8 +416,9 @@ impl QBodyHandler {
 
             let call = self.call_providers_once(source, body).await;
             let msg = match call {
+                // provider 链全败 = 任务失败，不得降级成"有回复"（issue #231）
                 Ok(m) => m,
-                Err(e) => return Self::sanitize_err_reply(&e),
+                Err(e) => return Err(Self::sanitize_err_reply(&e)),
             };
 
             let tool_calls = msg.get("tool_calls").cloned();
@@ -432,15 +435,17 @@ impl QBodyHandler {
             let calls = match tool_calls {
                 Some(serde_json::Value::Array(c)) if !c.is_empty() => c,
                 _ => {
-                    return last_text.unwrap_or_else(|| "(empty response from agent)".to_string());
+                    return Ok(
+                        last_text.unwrap_or_else(|| "(empty response from agent)".to_string())
+                    );
                 }
             };
 
             if step == MAX_TOOL_STEPS {
                 let base = last_text.unwrap_or_default();
-                return format!(
+                return Ok(format!(
                     "{base}\n\n⚠️ 已达工具步数上限（{MAX_TOOL_STEPS}），先汇报当前发现。"
-                );
+                ));
             }
 
             // 把 assistant 的 tool_calls 原样追加，再逐条执行并回喂 tool 结果。
@@ -475,7 +480,7 @@ impl QBodyHandler {
             }
         }
 
-        last_text.unwrap_or_else(|| "(agent loop ended without final answer)".to_string())
+        Ok(last_text.unwrap_or_else(|| "(agent loop ended without final answer)".to_string()))
     }
 
     /// 沿 provider 链发一次请求，返回成功响应里的 `message` 对象。
@@ -886,3 +891,7 @@ mod transport_scope_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "handler/task_state_honesty_tests.rs"]
+mod task_state_honesty_tests;
