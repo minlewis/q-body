@@ -51,6 +51,7 @@ mod webui;
 // ============================================================
 mod backlog;
 mod journal;
+mod journal_path;
 
 use a2a::types::*;
 use handler::QBodyHandler;
@@ -102,11 +103,11 @@ async fn get_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let exe_ev = exe_mtime_evidence(exe_src.as_deref(), now_secs);
-    let journal_ev =
-        journal_freshness_evidence(std::env::var("QBODY_JOURNAL_PATH").ok().as_deref());
+    // journal 路径单源解析（journal_path 模块）：两个证据读同一份判据
+    let journal_src = journal_path::journal_path();
+    let journal_ev = journal_freshness_evidence(journal_src.as_deref());
     // 证据 3：pump 统计锚定 JSONL 落盘行数（yoyo evt-0028：file reads 替代自报计数）
-    let journal_lc_ev =
-        journal_line_count_evidence(std::env::var("QBODY_JOURNAL_PATH").ok().as_deref());
+    let journal_lc_ev = journal_line_count_evidence(journal_src.as_deref());
 
     let report = build_report(uptime, &[exe_ev, journal_ev, journal_lc_ev]);
     Json(report)
@@ -214,7 +215,7 @@ async fn main() {
     // 缺省不落盘 —— 探针 Unconfigured 语义保持向后兼容。
     // Resume-strict gate：journal 可读性校验在任何请求处理之前执行——
     // 损坏即退出报错，绝不静默降级为空 journal 带病续跑。
-    if let Ok(p) = std::env::var("QBODY_JOURNAL_PATH") {
+    if let Some(p) = journal_path::journal_path() {
         if let Err(reason) = journal::Journal::verify_resume_strict(&p) {
             tracing::error!("resume-strict gate: {reason}");
             eprintln!("resume-strict gate: {reason}");
