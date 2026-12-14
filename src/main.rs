@@ -51,6 +51,7 @@ mod webui;
 // ============================================================
 mod backlog;
 mod journal;
+mod journal_cli;
 
 use a2a::types::*;
 use handler::QBodyHandler;
@@ -159,6 +160,14 @@ async fn main() {
     // 分类条目，Unknown/InvalidValue 类错误直接非零退出并打结构化 error body
     // （golden 字节级钉死），杜绝「非法输入静默回退默认端口」的自 concealing。
     let arg_strings: Vec<String> = std::env::args().skip(1).collect();
+
+    // 子命令分发：`journal record --json '<event>'`（issue #235 方案 A / #243）——
+    // journal 的进程内写入者，不经过 A2A 分发（JournalRecord 是 Internal scope），
+    // 也不进入下面的端口解析与 HTTP 服务启动。
+    if arg_strings.first().map(String::as_str) == Some(journal_cli::SUBCMD) {
+        std::process::exit(journal_cli::run(&arg_strings));
+    }
+
     let (port, outcomes) = usage::resolve_port(&arg_strings);
     if outcomes
         .iter()
