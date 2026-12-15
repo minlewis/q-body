@@ -191,15 +191,8 @@ async fn main() {
         }),
         default_input_modes: vec!["text".into()],
         default_output_modes: vec!["text".into()],
-        skills: vec![AgentSkill {
-            id: "q-body-core".into(),
-            name: "q-body Core".into(),
-            description: "核心 A2A 通信能力，用于验证 agent 间协作链路".into(),
-            tags: vec!["a2a".into(), "core".into(), "evolution".into()],
-            examples: vec!["hello".into(), "what can you do".into(), "你的能力".into()],
-            input_modes: vec!["text".into()],
-            output_modes: vec!["text".into()],
-        }],
+        // 派生自 METHODS 方法表（单一事实源），不再手写 skill 清单
+        skills: a2a::methods::agent_card_skills(),
         supported_interfaces: vec![AgentInterface {
             protocol_binding: "JSONRPC".into(),
             protocol_version: "1.0".into(),
