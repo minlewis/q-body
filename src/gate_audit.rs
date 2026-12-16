@@ -144,4 +144,62 @@ mod audit_tests {
             }
         }
     }
+
+    // ---- 正向对照（backlog 2026-12-16；借鉴 yoyo Day 291 per-gate positive controls）----
+    // 以上 5 条全是负路径。若某条 gate 谓词漂移成「恒假」（永远说不），或审计本身被
+    // 静默跳过（SOUL §15 假阴性 / §25「想象不出会失败的检查已经失败了」），负路径
+    // 测试仍会全绿。每个 gate 的正反两面必须一起钉住：no 要说不，yes 也要能说 yes。
+
+    /// 正控 1 — evolution_gate：划算的提案必须被放行（Admit）。
+    /// 与 `audit_no_zero_token_estimate_is_rejected` 成对：谓词漂移成恒拒时此测即红。
+    #[test]
+    fn positive_healthy_proposal_is_admitted() {
+        let gate = EvolutionGate::new(10_000, 0.5);
+        let d = gate.evaluate(CostEstimate {
+            est_tokens: 100,
+            est_value: 999.0,
+        });
+        assert_eq!(d, GateDecision::Admit, "划算的提案必须被 gate 放行");
+    }
+
+    /// 正控 2 — recency gate：事件率远低于阈值（rate=0.5 < 5.0）时 gate 必须说 yes，
+    /// 且策略选择必须走 date-range 臂（变体现名 `DateRange`）。
+    /// 与 `audit_no_healthy_rate_must_not_fallback` 成对。
+    #[test]
+    fn positive_low_rate_triggers_date_range_scan() {
+        let guard = RecencyGuard::with_threshold(5.0);
+        assert!(
+            guard.should_fallback_to_date_scan(0.5),
+            "rate 远低于阈值：gate 必须说 yes，fallback 必须发生"
+        );
+        assert!(
+            matches!(
+                guard.select_query_strategy(0.5),
+                crate::validator::recency::RecencyQuery::DateRange { .. }
+            ),
+            "低事件率必须走 DateRange 扫描"
+        );
+    }
+
+    /// 正控 3 — command validator：变量已定义且非空时 `rm -rf $VAR/data` 是合法
+    /// 可解析命令，扫描必须返回 Ok。与两条负路径审计（未设置 / 空串）成对。
+    #[test]
+    fn positive_defined_nonempty_variable_is_admitted() {
+        let var = "Q_BODY_AUDIT_SET_9F3E";
+        let saved = std::env::var(var).ok();
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var(var, "/tmp/q-body-audit-safe");
+        }
+        let res = scan_rm_command(&format!("rm -rf ${var}/data"));
+        // 恢复环境，避免污染并行/后续测试
+        #[allow(unused_unsafe)]
+        unsafe {
+            match saved {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
+            }
+        }
+        assert!(res.is_ok(), "变量已定义且非空必须放行（Ok），实际：{res:?}");
+    }
 }
