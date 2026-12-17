@@ -5,9 +5,9 @@
 //! 事后无法审计「当时注入了什么」。
 //!
 //! 设计（P0 = journal 记忆优先，警告先落账再考虑拦截）：
-//! - 启动/注入前对内容算指纹（FNV-1a 64，无第三方依赖）+ TAO 行数预算校验
+//! - 启动/注入前对内容算指纹（FNV-1a 64，无第三方依赖）+ TAO 行数软预算观测
 //! - hash 变化 → 先落一条 `trust_input` journal 事件再注入（可审计可回放）
-//! - 超预算不硬拦，`budget_ok=false` 落账可观测（同 cost_warn 哲学）
+//! - 超软预算不硬拦，`budget_ok=false` 落账可观测（同 cost_warn 哲学）
 //!
 //! standalone 模块先例同 learnings/clamp/cost：main 上暂无 SOUL 注入路径，
 //! 注入点落地 main 后一行接线。
@@ -15,8 +15,13 @@
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-/// TAO 宪法行数硬上限（≤3000 行）
-pub const TAO_MAX_LINES: usize = 3000;
+/// TAO 行数**观测性软预算**（advisory，非硬上限）
+///
+/// 源：`soul/TAO.md` 2026-09-17 修订（老板拍板，commit `8bb71b0` / merge `d574544`）——
+/// 「Rust 代码总行数」一栏已改为「克制扩展：新功能可解除，需三问 + justification」，
+/// 宪法真硬线只剩「单文件 ≤500 行」与「直接依赖数 ≤15 个」。
+/// 故本常量只是观测阈值：超线 → `budget_ok=false` 落账可观测，**不拦截注入**。
+pub const TAO_LINE_SOFT_BUDGET: usize = 3000;
 
 /// journal 事件类型名
 pub const TRUST_INPUT_EVENT: &str = "trust_input";
@@ -65,7 +70,7 @@ pub fn fingerprint(content: &str) -> (String, usize) {
     (fnv1a64(content), content.lines().count())
 }
 
-/// TAO 行数预算校验
+/// TAO 行数软预算校验（advisory：仅用于给 `budget_ok` 打标，不拦截注入）
 pub fn within_budget(lines: usize, max_lines: usize) -> bool {
     lines <= max_lines
 }
@@ -83,7 +88,7 @@ pub struct TrustInputEvent {
     pub new_hash: String,
     /// 本次内容行数
     pub lines: usize,
-    /// 是否在 TAO 行数预算内
+    /// 是否在 TAO 行数软预算内（advisory：仅提示，不拦截注入）
     pub budget_ok: bool,
     /// 事件归属（main_session / sub_agent）——进化事件流的信任边界标注
     pub origin: InputOrigin,
@@ -109,7 +114,7 @@ pub fn audit_injection(
         prev_hash: prev_hash.to_string(),
         new_hash,
         lines,
-        budget_ok: within_budget(lines, TAO_MAX_LINES),
+        budget_ok: within_budget(lines, TAO_LINE_SOFT_BUDGET),
         origin,
     })
 }
@@ -170,9 +175,10 @@ mod tests {
     }
 
     #[test]
-    fn test_within_budget() {
-        assert!(within_budget(3000, TAO_MAX_LINES));
-        assert!(!within_budget(3001, TAO_MAX_LINES));
+    fn test_soft_budget_boundary() {
+        // 边界：等于软预算仍算在预算内（沿用 09-06 recency 严格 > 判例）
+        assert!(within_budget(TAO_LINE_SOFT_BUDGET, TAO_LINE_SOFT_BUDGET));
+        assert!(!within_budget(TAO_LINE_SOFT_BUDGET + 1, TAO_LINE_SOFT_BUDGET));
     }
 
     #[test]
@@ -214,12 +220,51 @@ mod tests {
     }
 
     #[test]
-    fn test_over_budget_content_marks_budget_ok_false() {
-        let big = "x\n".repeat(TAO_MAX_LINES + 1);
+    fn test_over_soft_budget_marks_budget_ok_false_advisory() {
+        let big = "x\n".repeat(TAO_LINE_SOFT_BUDGET + 1);
         let ev = audit_injection("SOUL.md", "", &big, "t", InputOrigin::MainSession)
             .expect("first injection must record");
         assert!(!ev.budget_ok);
-        assert_eq!(ev.lines, TAO_MAX_LINES + 1);
+        assert_eq!(ev.lines, TAO_LINE_SOFT_BUDGET + 1);
+    }
+
+    #[test]
+    fn test_over_soft_budget_still_records_and_never_blocks_injection() {
+        // advisory 语义正反两面：超软预算 → budget_ok=false 但事件**仍落账**（Some），
+        // 且 lines 如实（不因超线而吞掉或改写内容）——软预算只提示，不拦截注入。
+        let big = "x\n".repeat(TAO_LINE_SOFT_BUDGET + 5);
+        let ev = audit_injection("SOUL.md", "", &big, "t", InputOrigin::MainSession)
+            .expect("over-soft-budget injection must still be recorded, not dropped");
+        assert!(!ev.budget_ok, "over soft budget must be flagged advisory");
+        assert_eq!(ev.lines, TAO_LINE_SOFT_BUDGET + 5, "line count must be reported as-is");
+        assert_eq!(ev.new_hash, fnv1a64(&big), "content fingerprint must be intact");
+        // 反向对照：预算内事件 budget_ok=true，语义两面都有锚点（§25）
+        let small = "x\n".repeat(TAO_LINE_SOFT_BUDGET);
+        let ev_ok = audit_injection("SOUL.md", "", &small, "t", InputOrigin::MainSession)
+            .expect("within-budget injection must record");
+        assert!(ev_ok.budget_ok);
+    }
+
+    #[test]
+    fn test_tao_constitution_hard_lines_are_single_file_and_deps_only() {
+        // §29 锚点：写在代码里的宪法数字必须与 soul/TAO.md 现文一致。
+        // 2026-09-17 修订后「Rust 代码总行数」是「克制扩展」，不是硬上限——
+        // 若哪天 TAO.md 那一行又把数字（如 3000）写成硬上限，本条转红要求同步核对。
+        let tao = include_str!("../soul/TAO.md");
+        let total_lines_row = tao
+            .lines()
+            .find(|l| l.contains("Rust 代码总行数"))
+            .expect("TAO.md must still have the total-lines table row");
+        assert!(
+            total_lines_row.contains("克制扩展"),
+            "total-lines row must be 克制扩展, not a hard number: {total_lines_row}"
+        );
+        assert!(
+            !total_lines_row.contains("3000"),
+            "total-lines row must not carry the retired 3000-line hard limit: {total_lines_row}"
+        );
+        assert!(tao.contains("≤ 500 行"), "single-file hard limit missing from TAO.md");
+        assert!(tao.contains("≤ 15 个"), "dependency hard limit missing from TAO.md");
     }
 
     #[test]
