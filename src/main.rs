@@ -87,8 +87,8 @@ async fn get_agent_card(State(state): State<Arc<AppState>>) -> impl IntoResponse
 
 async fn get_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     use health::{
-        EvidenceSource, build_report, exe_mtime_evidence, journal_freshness_evidence,
-        journal_line_count_evidence,
+        EvidenceSource, build_report_with_diagnostics, exe_mtime_evidence,
+        journal_freshness_evidence, journal_line_count_evidence,
     };
 
     let started = state.started_at;
@@ -108,7 +108,26 @@ async fn get_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let journal_lc_ev =
         journal_line_count_evidence(std::env::var("QBODY_JOURNAL_PATH").ok().as_deref());
 
-    let report = build_report(uptime, &[exe_ev, journal_ev, journal_lc_ev]);
+    let report = build_report_with_diagnostics(
+        uptime,
+        &[exe_ev, journal_ev, journal_lc_ev],
+        // 真实运行态诊断（yoyo #1261 doctor 语义：诊断输出必须是真实运行态
+        // 而非静态声明，杜绝报告与运行态漂移）
+        health::RuntimeDiagnostics {
+            exe_path: exe_src.clone(),
+            // 编译期注入的 git 短 commit = 进程 BuildID 代理（build.rs 注入）
+            build_id: usage::BUILD_COMMIT.map(String::from),
+            // 实际加载的 skills 清单（来自运行进程内存的 agent-card，非静态声明）
+            skills: state
+                .handler
+                .agent_card
+                .skills
+                .iter()
+                .map(|s| s.id.clone())
+                .collect(),
+            skills_measured: true,
+        },
+    );
     Json(report)
 }
 
