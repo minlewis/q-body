@@ -31,6 +31,7 @@ mod a2a;
 mod artifact;
 mod clamp;
 mod darkroom;
+mod envgate;
 mod evolution_gate;
 mod gate_audit;
 mod handler;
