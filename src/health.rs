@@ -31,6 +31,8 @@ pub enum EvidenceSource {
     Unconfigured,
     /// 配置了但测量失败（路径不存在/不可读）
     Unavailable,
+    /// 测量成功但证据已过期（mtime 可读 ≠ 还在跳：见 `JOURNAL_STALE_AFTER_SECS`）
+    Stale,
 }
 
 impl EvidenceSource {
@@ -39,6 +41,7 @@ impl EvidenceSource {
             EvidenceSource::Measured => "measured",
             EvidenceSource::Unconfigured => "unconfigured",
             EvidenceSource::Unavailable => "unavailable",
+            EvidenceSource::Stale => "stale",
         }
     }
 }
@@ -85,19 +88,21 @@ pub const VERDICT_UNVERIFIED: VerdictSpec = VerdictSpec {
 ///
 /// 规则（对齐 yoyo #915：UNVERIFIED 不升格）：
 /// - 任一关键证据 Unavailable → unverified（status 不得宣称 healthy）
-/// - 证据 Unconfigured 或零证据 → degraded（进程可活，但该项自证缺失）
+/// - 证据 Stale / Unconfigured 或零证据 → degraded（进程可活，但该项自证已老化/缺失）
 /// - 全部 Measured → verified
 ///
 /// 返回 (&VerdictSpec, 按词表钳制后的 status)：词表是唯一 status 承诺来源，
 /// 调用方不能再自由写 "healthy"。
 pub fn decide(sources: &[EvidenceSource]) -> (&'static VerdictSpec, &'static str) {
     let has_unavailable = sources.iter().any(|s| *s == EvidenceSource::Unavailable);
-    let has_unconfigured =
-        sources.is_empty() || sources.iter().any(|s| *s == EvidenceSource::Unconfigured);
+    let has_degraded = sources.is_empty()
+        || sources
+            .iter()
+            .any(|s| matches!(s, EvidenceSource::Unconfigured | EvidenceSource::Stale));
 
     let spec = if has_unavailable {
         &VERDICT_UNVERIFIED
-    } else if has_unconfigured {
+    } else if has_degraded {
         &VERDICT_DEGRADED
     } else {
         &VERDICT_VERIFIED
@@ -137,8 +142,31 @@ pub fn exe_mtime_evidence(
     }
 }
 
+/// journal 新鲜度阈值：超过 24h 未落账即判 Stale。
+///
+/// 借鉴：yologdev/yoyo-evolve — `synthesize: regenerate active memory context`
+/// → 记忆新鲜度必须是判定的一部分，不是旁注。mtime 可读只证明「文件在」，
+/// 不证明「泵还在跳」——25 天不落账却报 verified 就是 §25「不会失败的检查」。
+pub const JOURNAL_STALE_AFTER_SECS: u64 = 24 * 60 * 60;
+
+/// 证据 2 的纯谓词：把 mtime 与当前时钟比出「新鲜 / 过期」。
+///
+/// 严格大于阈值才算过期——恰好 24h 仍算新鲜（沿用 09-06 recency 阈值 `<` 判例
+/// 的严格比较语义，边界值不误判）。
+pub fn journal_freshness_source(mtime_secs: u64, now_secs: u64) -> EvidenceSource {
+    let age = now_secs.saturating_sub(mtime_secs);
+    if age > JOURNAL_STALE_AFTER_SECS {
+        EvidenceSource::Stale
+    } else {
+        EvidenceSource::Measured
+    }
+}
+
 /// 证据 2：最近 journal 时间戳 — 记忆泵是否还在跳
-pub fn journal_freshness_evidence(journal_path: Option<&str>) -> (EvidenceSource, Option<String>) {
+pub fn journal_freshness_evidence(
+    journal_path: Option<&str>,
+    now_secs: u64,
+) -> (EvidenceSource, Option<String>) {
     let Some(path) = journal_path else {
         return (EvidenceSource::Unconfigured, None);
     };
@@ -149,7 +177,10 @@ pub fn journal_freshness_evidence(journal_path: Option<&str>) -> (EvidenceSource
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                (EvidenceSource::Measured, Some(secs.to_string()))
+                (
+                    journal_freshness_source(secs, now_secs),
+                    Some(secs.to_string()),
+                )
             }
             Err(_) => (EvidenceSource::Unavailable, None),
         },
@@ -249,10 +280,11 @@ mod tests {
 
     #[test]
     fn test_journal_unconfigured_vs_unavailable() {
-        let (src, _) = journal_freshness_evidence(None);
+        let now = now_secs();
+        let (src, _) = journal_freshness_evidence(None, now);
         assert_eq!(src, EvidenceSource::Unconfigured);
 
-        let (src, _) = journal_freshness_evidence(Some("/nonexistent/journal.jsonl"));
+        let (src, _) = journal_freshness_evidence(Some("/nonexistent/journal.jsonl"), now);
         assert_eq!(src, EvidenceSource::Unavailable);
     }
 
@@ -263,9 +295,84 @@ mod tests {
         let file = dir.join("journal.jsonl");
         std::fs::write(&file, b"{}\n").unwrap();
 
-        let (src, raw) = journal_freshness_evidence(Some(file.to_str().unwrap()));
+        let (src, raw) = journal_freshness_evidence(Some(file.to_str().unwrap()), now_secs());
         assert_eq!(src, EvidenceSource::Measured);
         assert!(raw.unwrap().parse::<u64>().is_ok());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- 证据 2 的 staleness：mtime 可读 != 还在跳（§25 不会失败的检查）----
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn test_staleness_predicate_threshold_is_strict() {
+        let now = 1_000_000_000u64;
+        // 恰好 24h 仍新鲜（严格大于才过期，09-06 recency 判例同款）
+        assert_eq!(
+            journal_freshness_source(now - JOURNAL_STALE_AFTER_SECS, now),
+            EvidenceSource::Measured
+        );
+        assert_eq!(
+            journal_freshness_source(now - JOURNAL_STALE_AFTER_SECS - 1, now),
+            EvidenceSource::Stale
+        );
+        // 未来 mtime（时钟回拨）不得 panic：saturating 后 age=0 → 新鲜
+        assert_eq!(
+            journal_freshness_source(now + 999, now),
+            EvidenceSource::Measured
+        );
+    }
+
+    #[test]
+    fn test_fresh_journal_reports_verified() {
+        // 对照 1：刚写过的文件 → measured → verified
+        let dir = std::env::temp_dir().join(format!("qbody-health-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("journal.jsonl");
+        std::fs::write(&file, b"{}\n").unwrap();
+
+        let (src, _) = journal_freshness_evidence(Some(file.to_str().unwrap()), now_secs());
+        assert_eq!(src, EvidenceSource::Measured);
+        let r = build_report(60, &[(src, None)]);
+        assert_eq!(r.verdict, "verified");
+        assert_eq!(r.status, "healthy");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_stale_journal_mtime_25h_back_is_not_verified() {
+        // 对照 2：mtime 真回拨 25h → Stale → 不得宣称 verified（status 仍 healthy：
+        // 进程活着，老化的是证据本身）
+        let dir = std::env::temp_dir().join(format!("qbody-health-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("journal.jsonl");
+        std::fs::write(&file, b"{}\n").unwrap();
+
+        let back = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+        let fh = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        fh.set_modified(back).unwrap();
+        drop(fh);
+
+        let now = now_secs();
+        let (src, raw) = journal_freshness_evidence(Some(file.to_str().unwrap()), now);
+        assert_eq!(src, EvidenceSource::Stale);
+        // mtime 原始值仍如实透传（证据不因判定而降级成 None）
+        let mtime_secs = raw.expect("stale 证据仍须附 mtime").parse::<u64>().unwrap();
+        let age = now.saturating_sub(mtime_secs);
+        assert!(age > JOURNAL_STALE_AFTER_SECS, "回拨后 age={age} 应超阈值");
+
+        let r = build_report(60, &[(src, None)]);
+        assert_eq!(r.verdict, "degraded");
+        assert_ne!(r.verdict, "verified", "25h 不落账不得报 verified");
+        assert_eq!(r.status, "healthy");
 
         std::fs::remove_dir_all(&dir).ok();
     }
