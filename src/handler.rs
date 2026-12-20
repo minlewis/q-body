@@ -8,6 +8,7 @@
 use uuid::Uuid;
 
 use crate::a2a::cost::{CostJournal, check_cost_warn, estimate_cost_usd};
+use crate::a2a::methods::canonical_method;
 use crate::a2a::types::*;
 use crate::queue::{LlmFailureKind, LlmParseEvent};
 use crate::state::TaskStore;
@@ -99,14 +100,13 @@ impl QBodyHandler {
             .unwrap();
         }
 
-        match method {
-            "SendMessage" | "message/send" => self.handle_send_message(params, request_id).await,
-            "GetTask" | "tasks/get" => self.handle_get_task(params, request_id).await,
-            "ListTasks" | "tasks/list" => self.handle_list_tasks(params, request_id).await,
-            "Reflect" | "reflection/score" => self.handle_reflect(params, request_id),
-            "JournalRecord" | "journal/record" => {
-                self.handle_journal_record(params, request_id).await
-            }
+        // 分发表按 METHODS 表规范化（别名 → 规范名），别名清单不再在 match 里手抄
+        match canonical_method(method) {
+            Some("SendMessage") => self.handle_send_message(params, request_id).await,
+            Some("GetTask") => self.handle_get_task(params, request_id).await,
+            Some("ListTasks") => self.handle_list_tasks(params, request_id).await,
+            Some("Reflect") => self.handle_reflect(params, request_id),
+            Some("JournalRecord") => self.handle_journal_record(params, request_id).await,
             _ => serde_json::to_value(JsonRpcError::method_not_found(request_id, method)).unwrap(),
         }
     }
@@ -765,39 +765,34 @@ mod transport_scope_tests {
 
     #[test]
     fn test_scope_table_covers_full_dispatch_table() {
-        // 单一事实源对齐：handle_request 分发表里每个方法都必须有 scope 归属
-        for m in [
-            "SendMessage",
-            "message/send",
-            "GetTask",
-            "tasks/get",
-            "ListTasks",
-            "tasks/list",
-            "Reflect",
-            "reflection/score",
-            "JournalRecord",
-            "journal/record",
-        ] {
-            assert!(TransportScope::for_method(m).is_some(), "{m} unmapped");
+        // 单一事实源对齐：METHODS 表里每个方法（规范名 + 别名）都有 scope 归属
+        // ——测试不再手抄方法名清单，表本身即清单
+        for s in crate::a2a::methods::METHODS {
+            for m in [s.name, s.alias] {
+                assert_eq!(TransportScope::for_method(m), Some(s.scope), "{m} unmapped");
+                assert_eq!(canonical_method(m), Some(s.name), "{m} unscoped");
+            }
         }
     }
 
     #[test]
     fn test_a2a_verbs_are_a2a_scope() {
-        for m in ["SendMessage", "message/send", "GetTask", "tasks/get"] {
-            assert_eq!(TransportScope::for_method(m), Some(A2a), "{m}");
+        for s in crate::a2a::methods::METHODS.iter().filter(|s| s.scope == A2a) {
+            for m in [s.name, s.alias] {
+                assert_eq!(TransportScope::for_method(m), Some(A2a), "{m}");
+            }
         }
     }
 
     #[test]
     fn test_internal_verbs_are_internal_scope() {
-        for m in [
-            "Reflect",
-            "reflection/score",
-            "JournalRecord",
-            "journal/record",
-        ] {
-            assert_eq!(TransportScope::for_method(m), Some(Internal), "{m}");
+        for s in crate::a2a::methods::METHODS
+            .iter()
+            .filter(|s| s.scope == Internal)
+        {
+            for m in [s.name, s.alias] {
+                assert_eq!(TransportScope::for_method(m), Some(Internal), "{m}");
+            }
         }
     }
 

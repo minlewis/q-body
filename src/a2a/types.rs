@@ -229,16 +229,9 @@ pub enum TransportScope {
 
 impl TransportScope {
     /// 方法名（含别名归一化，"SendMessage"/"message/send" 同 scope）到 scope 的映射。
-    /// 单一事实源：handle_request 的分发表必须与本表对齐。
+    /// 派生自 METHODS 表（`a2a::methods`，单一事实源）——本处不再手写方法名。
     pub fn for_method(method: &str) -> Option<Self> {
-        match method.trim() {
-            "SendMessage" | "message/send" | "GetTask" | "tasks/get" | "ListTasks"
-            | "tasks/list" => Some(Self::A2a),
-            "Reflect" | "reflection/score" | "JournalRecord" | "journal/record" => {
-                Some(Self::Internal)
-            }
-            _ => None,
-        }
+        super::methods::method_spec(method).map(|s| s.scope)
     }
 
     /// 非 A2A 方法经 A2A 通道调用的结构化拒绝理由
