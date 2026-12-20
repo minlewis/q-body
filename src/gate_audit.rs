@@ -33,8 +33,14 @@
 //!    重点排查对象（本条目原文点名）。逐谓词核对：
 //!    - `audit_injection` 谓词 `new_hash == prev_hash → None`：声称回答
 //!      "内容是否变化"，核对的是同一内容的同一 FNV 指纹——键一致，**无漂移**。
-//!    - `within_budget` 谓词 `lines <= TAO_MAX_LINES`：声称回答"是否在
-//!      TAO ≤3000 行预算内"，边界语义与 TAO 宪法"≤"一致——**无漂移**。
+//!    - `within_budget` 谓词 `lines <= SRC_INPUT_MAX_LINES`：声称回答"本次注入
+//!      的行数是否在输入体量预算内"，核对的是同一常量——**谓词无漂移**。
+//!      但**判据来源曾漂移**（本节 2026-12-12 修正）：该常量旧名 `TAO_MAX_LINES`，
+//!      doc 自称"TAO 宪法行数硬上限（≤3000 行）"，据此把本模块判为"与 TAO 宪法
+//!      一致"——而 TAO 宪法自 2026-09-17（8bb71b0 / merge d574544）起已撤销 3000
+//!      行硬线，真硬线只有"单文件 ≤500 行 / 直接依赖 ≤15 个"。这等于替一条废止
+//!      的数字作证。现常量改名 `SRC_INPUT_MAX_LINES`、doc 指向 `soul/TAO.md` 原文，
+//!      并加守卫测试 `test_constitution_hard_lines_come_from_tao_md` 钉住判据来源。
 //!    - 风险点（非漂移，记录在案）：`budget_ok=false` 只落账不拦截是
 //!      有意设计（P0=journal 记忆优先，同 cost_warn 哲学），不是
 //!      "ignores a no"——no 被记录为事实而非被吞掉。

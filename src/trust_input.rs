@@ -15,8 +15,14 @@
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-/// TAO 宪法行数硬上限（≤3000 行）
-pub const TAO_MAX_LINES: usize = 3000;
+/// 输入体量预算：单次注入内容的行数上限（**不是** TAO 宪法硬线）。
+///
+/// TAO 真硬线是与宪法同源的两条：「单文件 ≤500 行」「直接依赖 ≤15 个」，见
+/// `soul/TAO.md` 现行表格；「Rust 总行数 3000」这一死数字已于 2026-09-17
+/// （commit 8bb71b0 / merge d574544）由老板拍板撤销。本常量只回答「这次注入
+/// 的文本有多大」，与宪法合规无关——要判断合规必须读 `soul/TAO.md` 原文，
+/// 不得引用本常量（旧名 `TAO_MAX_LINES` 的 doc 曾自称宪法硬上限，是判据来源漂移）。
+pub const SRC_INPUT_MAX_LINES: usize = 3000;
 
 /// journal 事件类型名
 pub const TRUST_INPUT_EVENT: &str = "trust_input";
@@ -109,7 +115,7 @@ pub fn audit_injection(
         prev_hash: prev_hash.to_string(),
         new_hash,
         lines,
-        budget_ok: within_budget(lines, TAO_MAX_LINES),
+        budget_ok: within_budget(lines, SRC_INPUT_MAX_LINES),
         origin,
     })
 }
@@ -171,8 +177,33 @@ mod tests {
 
     #[test]
     fn test_within_budget() {
-        assert!(within_budget(3000, TAO_MAX_LINES));
-        assert!(!within_budget(3001, TAO_MAX_LINES));
+        assert!(within_budget(SRC_INPUT_MAX_LINES, SRC_INPUT_MAX_LINES));
+        assert!(!within_budget(SRC_INPUT_MAX_LINES + 1, SRC_INPUT_MAX_LINES));
+    }
+
+    /// 守卫（12-12）：本模块预算常量与 TAO 宪法硬线必须是两件事。
+    ///
+    /// 宪法自 2026-09-17（8bb71b0 / d574544）起只有「单文件 ≤500 行 / 依赖 ≤15 个」，
+    /// 3000 行已不是硬线；旧常量名 `TAO_MAX_LINES` 与其 doc 曾替一条废止的数字背书。
+    /// 本测试从 `soul/TAO.md` 原文读判据，防下一次改宪又在代码里留一份过期副本。
+    #[test]
+    fn test_constitution_hard_lines_come_from_tao_md() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("soul/TAO.md");
+        let text = match std::fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(_) => {
+                eprintln!("skip: {} 不可读（非仓库内构建）", p.display());
+                return;
+            }
+        };
+        assert!(text.contains("≤ 500 行"), "TAO.md 必须仍载明单文件 ≤500 行硬线");
+        assert!(text.contains("≤ 15 个"), "TAO.md 必须仍载明直接依赖 ≤15 个硬线");
+        assert!(
+            !text.contains("≤ 3000") && !text.contains("≤3000"),
+            "TAO.md 不得重新把 3000 行声明成硬线；若真改宪，需同步 trust_input 预算常量语义"
+        );
+        // 预算常量的名字里不许出现 TAO：它回答的是输入体量，不是宪法合规
+        assert!(!stringify!(SRC_INPUT_MAX_LINES).contains("TAO"));
     }
 
     #[test]
@@ -215,11 +246,11 @@ mod tests {
 
     #[test]
     fn test_over_budget_content_marks_budget_ok_false() {
-        let big = "x\n".repeat(TAO_MAX_LINES + 1);
+        let big = "x\n".repeat(SRC_INPUT_MAX_LINES + 1);
         let ev = audit_injection("SOUL.md", "", &big, "t", InputOrigin::MainSession)
             .expect("first injection must record");
         assert!(!ev.budget_ok);
-        assert_eq!(ev.lines, TAO_MAX_LINES + 1);
+        assert_eq!(ev.lines, SRC_INPUT_MAX_LINES + 1);
     }
 
     #[test]
