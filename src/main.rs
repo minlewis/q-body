@@ -52,6 +52,11 @@ mod webui;
 mod backlog;
 mod journal;
 
+// 全局 env 测试互斥锁（仅 `cargo test` 编译，生产二进制零成本）。
+// 见 src/test_env_lock.rs 顶注：默认并行下同键 env 变异互踩是结构性隐患。
+#[cfg(test)]
+mod test_env_lock;
+
 use a2a::types::*;
 use handler::QBodyHandler;
 use state::TaskStore;
