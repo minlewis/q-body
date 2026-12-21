@@ -11,6 +11,10 @@ use crate::a2a::cost::{CostJournal, check_cost_warn, estimate_cost_usd};
 use crate::a2a::types::*;
 use crate::queue::{LlmFailureKind, LlmParseEvent};
 use crate::state::TaskStore;
+use crate::trust_input::TrustInputGate;
+
+/// trust_input 事件里的输入名：query_llm 注入的 journal soul 切片
+const SOUL_SLICE_INPUT_NAME: &str = "journal:soul_context_slice";
 
 /// 火山引擎 ark 主 provider 的模型名保留为链首条目（见 LLM_PROVIDERS）
 
@@ -68,6 +72,8 @@ pub struct QBodyHandler {
     pub cost_journal: CostJournal,
     /// 进化 journal（JSONL 持久化，P0=记忆；QBODY_JOURNAL_PATH 落盘）
     pub journal: tokio::sync::RwLock<crate::journal::Journal>,
+    /// 高影响力输入信任门（soul 切片注入前落账；借鉴 yoyo-evolve Day193/296）
+    pub trust_input: TrustInputGate,
     /// HTTP 客户端（复用连接，避免每次新建）
     http_client: reqwest::Client,
 }
@@ -79,6 +85,7 @@ impl QBodyHandler {
             agent_card,
             cost_journal: CostJournal::new(),
             journal: tokio::sync::RwLock::new(crate::journal::Journal::new()),
+            trust_input: TrustInputGate::new(),
             http_client: reqwest::Client::new(),
         }
     }
@@ -389,6 +396,9 @@ impl QBodyHandler {
              保持简洁、务实、带一点 🫧 风格。版本号 0.2.0（agent loop）。",
         );
         if !soul_slice.is_empty() {
+            // 注入前过 trust_input 门：指纹变化先落一条 trust_input 事件（先落账再注入）
+            crate::trust_input::record_if_changed(&self.trust_input, SOUL_SLICE_INPUT_NAME, &soul_slice)
+                .await;
             system_prompt.push_str("\n\n最近进化事件（journal 尾部预算切片）：\n");
             system_prompt.push_str(&soul_slice);
         }
