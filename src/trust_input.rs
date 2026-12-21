@@ -136,9 +136,150 @@ impl TrustInputJournal {
     }
 }
 
+/// 有状态注入门：记住上一次注入的指纹，只在变化时落账。
+///
+/// 无状态 `audit_injection` 需要调用方自己保存 `prev_hash`；本门把
+/// 「上一指纹 + 事件 journal」收在一处，注入点只调一次 `check`——
+/// 指纹未变 → None（高频 LLM 调用不刷事件），首次/变化 → 落事件并推进指纹。
+#[derive(Debug, Default)]
+pub struct TrustInputGate {
+    last: RwLock<String>,
+    journal: TrustInputJournal,
+}
+
+impl TrustInputGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 注入前过门：返回 Some(事件) 表示这次注入的内容与上次不同（已落账），
+    /// None 表示指纹未变、无需落账。调用方拿到 Some 即「先落账再注入」。
+    pub async fn check(
+        &self,
+        name: &str,
+        content: &str,
+        now_rfc3339: &str,
+        origin: InputOrigin,
+    ) -> Option<TrustInputEvent> {
+        let prev = self.last.read().await.clone();
+        let event = audit_injection(name, &prev, content, now_rfc3339, origin)?;
+        *self.last.write().await = event.new_hash.clone();
+        self.journal.record(event.clone()).await;
+        Some(event)
+    }
+
+    /// 已落账的全部事件（审计/回放用）
+    pub async fn events(&self) -> Vec<TrustInputEvent> {
+        self.journal.events().await
+    }
+
+    /// 当前记忆的指纹（空串 = 尚未注入过任何内容）
+    pub async fn last_hash(&self) -> String {
+        self.last.read().await.clone()
+    }
+}
+
+/// 注入点的单行接线：过门 → 有变化即 `tracing::info!` 落账（未变静默）。
+/// 时间戳与 origin 由本函数定（注入方是主会话自身），调用方只管「先落账再注入」。
+pub async fn record_if_changed(
+    gate: &TrustInputGate,
+    name: &str,
+    content: &str,
+) -> Option<TrustInputEvent> {
+    let event = gate
+        .check(
+            name,
+            content,
+            &chrono::Utc::now().to_rfc3339(),
+            InputOrigin::MainSession,
+        )
+        .await?;
+    tracing::info!(
+        name = %event.name,
+        prev_hash = %event.prev_hash,
+        new_hash = %event.new_hash,
+        lines = event.lines,
+        budget_ok = event.budget_ok,
+        origin = event.origin.as_str(),
+        "trust_input event recorded before injection"
+    );
+    Some(event)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_gate_first_injection_records_then_unchanged_is_quiet() {
+        let gate = TrustInputGate::new();
+        let content = "# soul slice\nbelief: 知行合一";
+        let ev = gate
+            .check("journal:soul_context_slice", content, "t1", InputOrigin::MainSession)
+            .await
+            .expect("first injection must record");
+        assert_eq!(ev.prev_hash, "");
+        assert_eq!(ev.new_hash, fnv1a64(content));
+        assert_eq!(ev.lines, 2);
+        assert_eq!(ev.origin, InputOrigin::MainSession);
+        // 同内容再次注入：指纹未变 -> 不落账（不刷事件）
+        assert!(gate
+            .check("journal:soul_context_slice", content, "t2", InputOrigin::MainSession)
+            .await
+            .is_none());
+        assert_eq!(gate.events().await.len(), 1);
+        assert_eq!(gate.last_hash().await, ev.new_hash);
+    }
+
+    #[tokio::test]
+    async fn test_gate_changed_content_chains_prev_hash() {
+        let gate = TrustInputGate::new();
+        let first = gate
+            .check("journal:soul_context_slice", "v1", "t1", InputOrigin::MainSession)
+            .await
+            .expect("first must record");
+        let second = gate
+            .check("journal:soul_context_slice", "v2 tampered", "t2", InputOrigin::MainSession)
+            .await
+            .expect("change must record");
+        assert_eq!(second.prev_hash, first.new_hash);
+        assert_eq!(second.new_hash, fnv1a64("v2 tampered"));
+        let all = gate.events().await;
+        assert_eq!(all.len(), 2);
+        // 时间线可回放：第二条 prev_hash == 第一条 new_hash
+        assert_eq!(all[1].prev_hash, all[0].new_hash);
+    }
+
+    #[tokio::test]
+    async fn test_record_if_changed_only_on_change() {
+        let gate = TrustInputGate::new();
+        let first = record_if_changed(&gate, "journal:soul_context_slice", "slice v1")
+            .await
+            .expect("first injection must record");
+        assert_eq!(first.origin, InputOrigin::MainSession);
+        assert!(record_if_changed(&gate, "journal:soul_context_slice", "slice v1")
+            .await
+            .is_none());
+        let second = record_if_changed(&gate, "journal:soul_context_slice", "slice v2")
+            .await
+            .expect("change must record");
+        assert_eq!(second.prev_hash, first.new_hash);
+        assert_eq!(gate.events().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_gate_over_budget_records_advisory_event() {
+        let gate = TrustInputGate::new();
+        let big = "x\n".repeat(TAO_MAX_LINES + 1);
+        let ev = gate
+            .check("journal:soul_context_slice", &big, "t1", InputOrigin::MainSession)
+            .await
+            .expect("must record even over budget");
+        assert!(!ev.budget_ok);
+        assert_eq!(ev.lines, TAO_MAX_LINES + 1);
+        // advisory：事件照常落账（不因超预算而不记录）
+        assert_eq!(gate.events().await.len(), 1);
+    }
 
     #[test]
     fn test_fnv1a64_is_stable_and_hex16() {
