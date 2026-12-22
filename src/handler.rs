@@ -503,13 +503,32 @@ impl QBodyHandler {
 
             request_body["model"] = serde_json::Value::String(provider.model.to_string());
 
-            let response = self
-                .http_client
-                .post(provider.api_url)
-                .header("Authorization", format!("Bearer {}", api_key))
-                .json(&request_body)
-                .send()
-                .await;
+            // pre-stream 瞬时态（502/504）只重试一次（借鉴 yoyo-evolve Day 297 #1365）：
+            // 请求尚未进入流式阶段，网关抖动重放是安全的；attempt >= 1 不再重试。
+            let response = 'send: {
+                for attempt in 0..=1u8 {
+                    let resp = self
+                        .http_client
+                        .post(provider.api_url)
+                        .header("Authorization", format!("Bearer {}", api_key))
+                        .json(&request_body)
+                        .send()
+                        .await;
+                    if let Ok(r) = &resp {
+                        if crate::queue::should_retry_pre_stream(attempt, r.status().as_u16()) {
+                            tracing::warn!(
+                                "LLM provider {} returned transient {} on attempt {} - retrying once",
+                                provider.name,
+                                r.status(),
+                                attempt
+                            );
+                            continue;
+                        }
+                    }
+                    break 'send resp;
+                }
+                unreachable!("attempt 1 never retries")
+            };
 
             match response {
                 Ok(resp) => {

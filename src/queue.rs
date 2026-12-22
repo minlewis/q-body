@@ -30,6 +30,25 @@ pub fn is_user_cancellation(err: &str) -> bool {
     USER_CANCELLATION_PATTERNS.iter().any(|p| lower.contains(p))
 }
 
+/// pre-stream 瞬时状态码词表（借鉴 yoyo-evolve Day 297 #1365 Task 1 —
+/// 请求还没进入流式阶段时，网关抖动重放是安全的）。
+///
+/// 单一事实源：判定函数只读这张表，不在别处再抄一份数字。
+const TRANSIENT_PRE_STREAM_STATUSES: &[u16] = &[502, 504];
+
+/// 判定一个 HTTP 状态码是否属于「pre-stream 瞬时错误」（可重放）。
+pub fn is_transient_pre_stream_status(status: u16) -> bool {
+    TRANSIENT_PRE_STREAM_STATUSES.contains(&status)
+}
+
+/// 判定在某次 attempt 上遇到该状态码时是否应该重试。
+///
+/// 只允许 attempt 0 重试一次（attempt >= 1 恒为假），
+/// 避免把一次网关抖动放大成无限重试。
+pub fn should_retry_pre_stream(attempt: u8, status: u16) -> bool {
+    attempt == 0 && is_transient_pre_stream_status(status)
+}
+
 /// LLM 解析失败事件的类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmFailureKind {
@@ -219,5 +238,48 @@ mod tests {
         ];
         assert!(!kinds.contains(&"canceled"));
         assert!(!kinds.contains(&"cancelled"));
+    }
+
+    // === pre-stream 瞬时状态（借鉴 yoyo-evolve Day 297 #1365）===
+
+    #[test]
+    fn test_transient_pre_stream_status_positive() {
+        for s in [502u16, 504] {
+            assert!(
+                is_transient_pre_stream_status(s),
+                "status {s} must be transient pre-stream"
+            );
+            assert!(
+                should_retry_pre_stream(0, s),
+                "attempt 0 with status {s} must retry once"
+            );
+        }
+    }
+
+    #[test]
+    fn test_transient_pre_stream_status_negative() {
+        for s in [200u16, 400, 401, 429, 500, 503] {
+            assert!(
+                !is_transient_pre_stream_status(s),
+                "status {s} must not be transient pre-stream"
+            );
+            assert!(
+                !should_retry_pre_stream(0, s),
+                "attempt 0 with status {s} must not retry"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pre_stream_retry_only_once() {
+        // attempt >= 1 恒不重试：只允许一次重放，不把抖动放大成重试风暴
+        for attempt in 1u8..=3 {
+            for s in [502u16, 504] {
+                assert!(
+                    !should_retry_pre_stream(attempt, s),
+                    "attempt {attempt} with status {s} must not retry"
+                );
+            }
+        }
     }
 }
