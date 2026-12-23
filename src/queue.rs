@@ -51,6 +51,32 @@ impl LlmFailureKind {
     }
 }
 
+/// LLM 调用的显式超时上限默认值（秒）。
+///
+/// 借鉴 yoyo-evolve Day 298 — 静默必须显式设上限、失败时说出是哪个变量。
+/// 环境变量 [`LLM_TIMEOUT_ENV`] 可覆盖；缺失 / 非数字 / 0 一律回落本值。
+pub const LLM_TIMEOUT_DEFAULT_SECS: u64 = 120;
+
+/// 承载 LLM 超时上限的环境变量名（读取与日志文案共用同一事实源）。
+pub const LLM_TIMEOUT_ENV: &str = "QBODY_LLM_TIMEOUT_SECS";
+
+/// 解析 LLM 超时上限：`raw` 为 [`LLM_TIMEOUT_ENV`] 的原始值。
+///
+/// 缺失、非数字、为 0 → 回落 [`LLM_TIMEOUT_DEFAULT_SECS`]
+/// （不静默接受「0 秒上限」把每次调用立刻判超时）。
+pub fn llm_timeout_secs_from(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim).and_then(|s| s.parse::<u64>().ok()) {
+        Some(secs) if secs > 0 => secs,
+        _ => LLM_TIMEOUT_DEFAULT_SECS,
+    }
+}
+
+/// 读取当前进程的 LLM 超时上限（[`LLM_TIMEOUT_ENV`]）。
+pub fn llm_timeout_secs() -> u64 {
+    let raw = std::env::var(LLM_TIMEOUT_ENV).ok();
+    llm_timeout_secs_from(raw.as_deref())
+}
+
 /// LLM 调用失败的结构化事件
 ///
 /// 在每次失败发射点即时记录，为后续重试策略优化提供数据依据。
@@ -168,6 +194,33 @@ mod tests {
         );
         assert_eq!(event.kind, LlmFailureKind::JsonParse);
         assert_eq!(event.response_length, 3281);
+    }
+
+    // === LLM 显式超时（借鉴 yoyo-evolve Day 298）===
+
+    #[test]
+    fn test_llm_timeout_secs_valid_value() {
+        assert_eq!(llm_timeout_secs_from(Some("30")), 30);
+        assert_eq!(llm_timeout_secs_from(Some("  45  ")), 45);
+    }
+
+    #[test]
+    fn test_llm_timeout_secs_invalid_falls_back() {
+        // 非数字 / 0 / 负数 / 空串：一律回落默认值，不静默接受 0 秒上限
+        for raw in ["abc", "0", "-5", "", "   ", "12.5"] {
+            assert_eq!(
+                llm_timeout_secs_from(Some(raw)),
+                LLM_TIMEOUT_DEFAULT_SECS,
+                "raw={raw:?} must fall back to the default"
+            );
+        }
+    }
+
+    #[test]
+    fn test_llm_timeout_secs_missing_falls_back() {
+        assert_eq!(llm_timeout_secs_from(None), LLM_TIMEOUT_DEFAULT_SECS);
+        assert_eq!(LLM_TIMEOUT_DEFAULT_SECS, 120);
+        assert_eq!(LLM_TIMEOUT_ENV, "QBODY_LLM_TIMEOUT_SECS");
     }
 
     // === 取消分类词表（借鉴 yoyo-evolve #988）===

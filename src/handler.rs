@@ -74,12 +74,26 @@ pub struct QBodyHandler {
 
 impl QBodyHandler {
     pub fn new(task_store: TaskStore, agent_card: AgentCard) -> Self {
+        // 显式超时上限（借鉴 yoyo-evolve Day 298 — 静默必须显式设上限）：
+        // 缺失/非法/0 回落 LLM_TIMEOUT_DEFAULT_SECS；client 建不起来才 warn + 退裸 client。
+        let timeout_secs = crate::queue::llm_timeout_secs();
+        let http_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .build()
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    "failed to build LLM client with timeout {}s: {} — falling back to default client",
+                    timeout_secs,
+                    e
+                );
+                reqwest::Client::new()
+            });
         Self {
             task_store,
             agent_card,
             cost_journal: CostJournal::new(),
             journal: tokio::sync::RwLock::new(crate::journal::Journal::new()),
-            http_client: reqwest::Client::new(),
+            http_client,
         }
     }
 
@@ -564,6 +578,17 @@ impl QBodyHandler {
                     }
                 }
                 Err(e) => {
+                    // 静默必须显式设上限（借鉴 yoyo-evolve Day 298）：超时单独点名，
+                    // 让「挂死」在日志里可辨认，而不是混进通用 HTTP 失败。
+                    if e.is_timeout() {
+                        tracing::error!(
+                            "LLM provider {} timed out at {}={}s 上限 — failing over",
+                            provider.name,
+                            crate::queue::LLM_TIMEOUT_ENV,
+                            crate::queue::llm_timeout_secs()
+                        );
+                    }
+
                     // 取消分类（借鉴 yoyo-evolve #988）：Ctrl-C/用户取消不是真实失败，
                     // 不记 failure 事件（不污染失败计数）、不 failover（不重跑 fallback
                     // provider），直接终止 provider 链；真实失败才走原 failover 链。
